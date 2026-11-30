@@ -1,5 +1,6 @@
 use crate::config::ThresholdConfig;
 use crate::state::{Health, Snapshot};
+use crate::status::Outage;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -14,6 +15,8 @@ pub enum Event {
     ThresholdCrossed { metric: Metric, level: u8 },
     WindowReset { metric: Metric },
     Unauthorized,
+    ServiceDegraded(Outage),
+    ServiceRestored,
 }
 
 /// A `resets_at` only counts as a fresh window when it advances by more than
@@ -46,6 +49,8 @@ struct Persisted {
     seen: bool,
     #[serde(default)]
     notified_unauthorized: bool,
+    #[serde(default)]
+    notified_outage: bool,
 }
 
 pub struct Detector {
@@ -104,6 +109,22 @@ impl Detector {
             }
         } else {
             self.state.notified_unauthorized = false;
+        }
+
+        // Same rule as above: reported on the first cycle too, once per
+        // outage, and the flag is persisted so a restart mid-outage stays
+        // quiet. A change of level or of incident text inside one outage is
+        // not news worth a banner; the icon and the menu already follow it.
+        match (&snap.outage, self.state.notified_outage) {
+            (Some(o), false) => {
+                events.push(Event::ServiceDegraded(o.clone()));
+                self.state.notified_outage = true;
+            }
+            (None, true) => {
+                events.push(Event::ServiceRestored);
+                self.state.notified_outage = false;
+            }
+            _ => {}
         }
 
         let first_run = !self.state.seen;
@@ -485,5 +506,38 @@ mod tests {
                 level: 75
             }
         ));
+    }
+
+    #[test]
+    fn an_outage_is_announced_once_and_its_end_once() {
+        use crate::status::Level;
+        let mut d = Detector::new(cfg());
+        let outage = |level| Snapshot {
+            outage: Some(Outage {
+                level,
+                problems: Vec::new(),
+                incident: None,
+            }),
+            ..Default::default()
+        };
+        let outages = |events: Vec<Event>| {
+            events
+                .into_iter()
+                .filter(|e| matches!(e, Event::ServiceDegraded(_) | Event::ServiceRestored))
+                .collect::<Vec<_>>()
+        };
+
+        // First cycle included: a daemon started mid-outage says so.
+        assert!(matches!(
+            outages(d.diff(&outage(Level::Degraded)))[..],
+            [Event::ServiceDegraded(_)]
+        ));
+        // Escalating inside the same outage is not a second banner.
+        assert!(outages(d.diff(&outage(Level::Outage))).is_empty());
+        assert_eq!(
+            outages(d.diff(&Snapshot::default())),
+            [Event::ServiceRestored]
+        );
+        assert!(outages(d.diff(&Snapshot::default())).is_empty());
     }
 }

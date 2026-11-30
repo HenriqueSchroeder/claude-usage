@@ -1,4 +1,5 @@
 use crate::events::{Event, Metric};
+use crate::status::Level;
 use std::collections::HashMap;
 use zbus::blocking::Connection;
 use zbus::zvariant::Value;
@@ -39,6 +40,27 @@ pub fn message_for(event: &Event) -> (String, String, bool) {
             "Sem autorização".into(),
             "Abra o Claude Code uma vez para renovar o acesso.".into(),
             true,
+        ),
+        Event::ServiceDegraded(o) => {
+            let mut body = o
+                .problems
+                .iter()
+                .map(|p| format!("{}: {}", p.component, p.status))
+                .collect::<Vec<_>>()
+                .join("\n");
+            if let Some(i) = &o.incident {
+                body.push_str(&format!("\n{i}"));
+            }
+            (
+                "Claude com instabilidade".into(),
+                body,
+                o.level == Level::Outage,
+            )
+        }
+        Event::ServiceRestored => (
+            "Claude normalizado".into(),
+            "API e Claude Code voltaram a operar normalmente.".into(),
+            false,
         ),
     }
 }

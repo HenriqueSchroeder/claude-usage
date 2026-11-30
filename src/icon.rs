@@ -65,6 +65,50 @@ pub fn ring(percent: f32, color: Rgb, size: u32) -> Vec<u8> {
     out
 }
 
+/// Stamps a status dot on the lower-right of an ARGB icon `ring` drew.
+///
+/// The dot is cut out of whatever is under it with a transparent gap first:
+/// at 22px an orange dot touching a green arc reads as one smudge, not as a
+/// separate signal.
+pub fn badge(px: &mut [u8], size: u32, color: Rgb) {
+    let s = size as f32;
+    let (cx, cy) = (s * 0.78, s * 0.78);
+    let r = s * 0.2;
+    let gap = r + s * 0.08;
+    let total = (SS * SS) as f32;
+
+    for y in 0..size {
+        for x in 0..size {
+            let (mut on_dot, mut on_gap) = (0u32, 0u32);
+            for sy in 0..SS {
+                for sx in 0..SS {
+                    let dx = x as f32 + (sx as f32 + 0.5) / SS as f32 - cx;
+                    let dy = y as f32 + (sy as f32 + 0.5) / SS as f32 - cy;
+                    let d = (dx * dx + dy * dy).sqrt();
+                    on_dot += (d <= r) as u32;
+                    on_gap += (d <= gap) as u32;
+                }
+            }
+            if on_gap == 0 {
+                continue;
+            }
+            let i = ((y * size + x) * 4) as usize;
+            let a = on_dot as f32 / total;
+            let under = px[i] as f32 / 255.0 * (1.0 - on_gap as f32 / total);
+            let out = a + under * (1.0 - a);
+            px[i] = (out * 255.0).round() as u8;
+            if out > 0.0 {
+                let mix = |c: u8, d: u8| {
+                    ((c as f32 * a + d as f32 * under * (1.0 - a)) / out).round() as u8
+                };
+                px[i + 1] = mix(color.0, px[i + 1]);
+                px[i + 2] = mix(color.1, px[i + 2]);
+                px[i + 3] = mix(color.2, px[i + 3]);
+            }
+        }
+    }
+}
+
 /// Interval between pushed animation frames.
 ///
 /// Small enough to read as motion; large enough that a few seconds of
@@ -166,5 +210,24 @@ mod tests {
         let steady = ring(50.0, RED, 22);
         let dim = pulse_frame(50.0, RED, 22, 0, 10);
         assert_ne!(steady, dim);
+    }
+
+    #[test]
+    fn a_badge_paints_its_corner_and_cuts_a_gap_around_it() {
+        let size = 44;
+        let mut px = ring(100.0, RED, size);
+        let at = |x: u32, y: u32| ((y * size + x) * 4) as usize;
+        let edge = at(24, 38); // on the full ring, inside the gap, off the dot
+        assert!(px[edge] > 0);
+
+        badge(&mut px, size, Rgb(0, 0xff, 0));
+        let center = at(34, 34);
+        assert_eq!(&px[center..center + 4], &[255, 0, 0xff, 0]);
+        assert_eq!(px[edge], 0);
+        // The opposite corner is untouched.
+        assert_eq!(
+            px[at(10, 3)..at(10, 3) + 4],
+            ring(100.0, RED, size)[at(10, 3)..at(10, 3) + 4]
+        );
     }
 }

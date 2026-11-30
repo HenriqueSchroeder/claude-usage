@@ -1,5 +1,6 @@
 use crate::quota::Quota;
 use crate::session::SessionInfo;
+use crate::status::Outage;
 use time::{Duration, OffsetDateTime};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -25,6 +26,9 @@ pub struct Snapshot {
     /// `None` when the session used a model with no entry in the price table,
     /// which is not the same thing as a session that cost nothing.
     pub cost_usd: Option<f64>,
+    /// Trouble on the status page for the API or Claude Code. Independent of
+    /// `health`: that one is about this daemon's own reading of the quota.
+    pub outage: Option<Outage>,
 }
 
 impl Snapshot {

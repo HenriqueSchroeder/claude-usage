@@ -1,7 +1,8 @@
-use crate::icon::{pulse_frame, ring};
+use crate::icon::{badge, pulse_frame, ring};
 use crate::quota::Severity;
-use crate::render::{human_duration, BarOutput, Effect, NO_VALUE};
+use crate::render::{human_duration, BarOutput, Effect, Rgb, NO_VALUE};
 use crate::state::{Health, Snapshot};
+use crate::status::Level;
 use ksni::{menu::StandardItem, Icon, MenuItem, OfflineReason, Status, Tray};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -90,6 +91,9 @@ impl Indicator {
     }
 }
 
+const DEGRADED: Rgb = Rgb(0xff, 0x78, 0x00);
+const OUTAGE: Rgb = Rgb(0xe0, 0x1b, 0x24);
+
 /// Normal and HiDPI. Hosts pick whichever matches the panel scale.
 const ICON_SIZES: [i32; 2] = [22, 44];
 
@@ -162,13 +166,23 @@ impl Indicator {
         let percent = self.arc_percent();
         ICON_SIZES
             .iter()
-            .map(|&s| Icon {
-                width: s,
-                height: s,
-                data: match self.pulse {
+            .map(|&s| {
+                let mut data = match self.pulse {
                     Some((i, count)) => pulse_frame(percent, self.bar.color, s as u32, i, count),
                     None => ring(percent, self.bar.color, s as u32),
-                },
+                };
+                if let Some(o) = &self.snap.outage {
+                    let color = match o.level {
+                        Level::Degraded => DEGRADED,
+                        Level::Outage => OUTAGE,
+                    };
+                    badge(&mut data, s as u32, color);
+                }
+                Icon {
+                    width: s,
+                    height: s,
+                    data,
+                }
             })
             .collect()
     }
@@ -235,6 +249,16 @@ impl Tray for Indicator {
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
         let mut items = Vec::new();
+
+        if let Some(o) = &self.snap.outage {
+            for p in &o.problems {
+                items.push(info(format!("⚠ {}: {}", p.component, p.status)));
+            }
+            if let Some(i) = &o.incident {
+                items.push(info(format!("    {i}")));
+            }
+            items.push(MenuItem::Separator);
+        }
 
         if let Some(line) = health_line(&self.snap.health) {
             items.push(info(line));

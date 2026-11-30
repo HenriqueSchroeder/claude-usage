@@ -10,6 +10,7 @@ mod quota;
 mod render;
 mod session;
 mod state;
+mod status;
 mod tray;
 
 use ksni::blocking::TrayMethods;
@@ -77,6 +78,14 @@ struct Daemon {
     /// file as it is when the wait starts: a refresh landing during the
     /// request would otherwise already be the baseline and never wake us.
     creds_seen: Option<std::time::SystemTime>,
+    /// `None` turns the status page check off; tests run with it off so a
+    /// cycle never touches the network.
+    status_url: Option<&'static str>,
+    /// Last answer from the status page. A failed check keeps it: dropping
+    /// to "no outage" on a timeout would announce a recovery that never
+    /// happened, and lighting the icon would invent an outage instead.
+    outage: Option<status::Outage>,
+    status_notes: diag::Notes,
 }
 
 /// The result of reconciling one fetch against the last known reading.
@@ -243,11 +252,26 @@ impl Daemon {
         }
     }
 
+    fn read_status(&mut self) {
+        let Some(url) = self.status_url else {
+            return;
+        };
+        match status::fetch(&self.agent, url) {
+            Ok(outage) => {
+                self.outage = outage;
+                self.status_notes.clear();
+            }
+            Err(e) => self.status_notes.say(format!("status page: {e}")),
+        }
+    }
+
     fn announce(&mut self, event: &events::Event) {
         let wanted = match event {
             events::Event::ThresholdCrossed { .. } => self.cfg.threshold.notify,
             events::Event::WindowReset { .. } => self.cfg.reset.notify,
-            events::Event::Unauthorized => true,
+            events::Event::Unauthorized
+            | events::Event::ServiceDegraded(_)
+            | events::Event::ServiceRestored => true,
         };
         if !wanted {
             return;
@@ -285,6 +309,8 @@ impl Daemon {
         // The last good reading outlives a failed poll; `health` is what says
         // how much to trust it.
         snap.quota = self.last_quota.clone();
+        self.read_status();
+        snap.outage = self.outage.clone();
 
         self.refresh_tailer();
         if let Some(t) = self.tailer.as_mut() {
@@ -485,6 +511,9 @@ fn main() {
         notes: diag::Notes::default(),
         failures: 0,
         creds_seen: None,
+        status_url: Some(status::STATUS_URL),
+        outage: None,
+        status_notes: diag::Notes::default(),
     };
 
     // First reading before the item appears, so the panel never shows a
@@ -576,6 +605,9 @@ mod tests {
             notes: diag::Notes::default(),
             failures: 0,
             creds_seen: None,
+            status_url: None,
+            outage: None,
+            status_notes: diag::Notes::default(),
         }
     }
 
