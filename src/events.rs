@@ -115,7 +115,12 @@ impl Detector {
         // outage, and the flag is persisted so a restart mid-outage stays
         // quiet. A change of level or of incident text inside one outage is
         // not news worth a banner; the icon and the menu already follow it.
+        //
+        // Skipped until the page has answered once: a daemon restarted
+        // mid-outage whose first check times out would otherwise announce a
+        // recovery, then the same outage again on the next good read.
         match (&snap.outage, self.state.notified_outage) {
+            _ if !snap.status_known => {}
             (Some(o), false) => {
                 events.push(Event::ServiceDegraded(o.clone()));
                 self.state.notified_outage = true;
@@ -518,6 +523,11 @@ mod tests {
                 problems: Vec::new(),
                 incident: None,
             }),
+            status_known: true,
+            ..Default::default()
+        };
+        let healthy = || Snapshot {
+            status_known: true,
             ..Default::default()
         };
         let outages = |events: Vec<Event>| {
@@ -534,10 +544,9 @@ mod tests {
         ));
         // Escalating inside the same outage is not a second banner.
         assert!(outages(d.diff(&outage(Level::Outage))).is_empty());
-        assert_eq!(
-            outages(d.diff(&Snapshot::default())),
-            [Event::ServiceRestored]
-        );
+        // A status page that has not answered yet is not a recovery.
         assert!(outages(d.diff(&Snapshot::default())).is_empty());
+        assert_eq!(outages(d.diff(&healthy())), [Event::ServiceRestored]);
+        assert!(outages(d.diff(&healthy())).is_empty());
     }
 }

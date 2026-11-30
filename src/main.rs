@@ -35,6 +35,21 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 /// How often to re-stat `.credentials.json` while backing off. Only while
 /// backing off — a healthy loop sleeps through its whole interval.
 const CREDS_CHECK_INTERVAL: Duration = Duration::from_secs(15);
+/// How often the status page is read, on its own clock. Riding the quota
+/// poll meant a quota backoff (up to 15 minutes) also silenced the status
+/// check, which is exactly when an outage is most likely to be the cause.
+/// The page is a public CDN-cached document (`max-age=10`), so a minute is
+/// no load on anyone.
+const STATUS_INTERVAL: Duration = Duration::from_secs(60);
+
+/// What ended a `Daemon::wait`.
+#[derive(Debug, PartialEq, Eq)]
+enum Wake {
+    /// The quota poll is due, or was asked for.
+    Poll,
+    /// The status page changed while the quota poll was still waiting.
+    Status,
+}
 
 fn backoff_seconds(failures: u32, base: u64) -> u64 {
     base.saturating_mul(1u64 << failures.min(10))
@@ -80,11 +95,22 @@ struct Daemon {
     creds_seen: Option<std::time::SystemTime>,
     /// `None` turns the status page check off; tests run with it off so a
     /// cycle never touches the network.
-    status_url: Option<&'static str>,
+    status_url: Option<String>,
+    /// When the status page was last read, successful or not.
+    status_checked: Instant,
+    /// When the next quota poll is due. Kept across a status-only refresh,
+    /// so an outage changing mid-backoff redraws the icon without cutting
+    /// the backoff short.
+    quota_due: Option<Instant>,
+    /// Health as of the last quota poll, for redraws that do not poll.
+    health: Health,
     /// Last answer from the status page. A failed check keeps it: dropping
     /// to "no outage" on a timeout would announce a recovery that never
     /// happened, and lighting the icon would invent an outage instead.
-    outage: Option<status::Outage>,
+    ///
+    /// The outer `None` is "never answered since startup", which the
+    /// detector must not mistake for a healthy page.
+    outage: Option<Option<status::Outage>>,
     status_notes: diag::Notes,
 }
 
@@ -252,16 +278,23 @@ impl Daemon {
         }
     }
 
-    fn read_status(&mut self) {
-        let Some(url) = self.status_url else {
-            return;
+    /// Returns whether the outage changed.
+    fn read_status(&mut self) -> bool {
+        self.status_checked = Instant::now();
+        let Some(url) = self.status_url.as_deref() else {
+            return false;
         };
         match status::fetch(&self.agent, url) {
             Ok(outage) => {
-                self.outage = outage;
                 self.status_notes.clear();
+                let changed = self.outage.as_ref() != Some(&outage);
+                self.outage = Some(outage);
+                changed
             }
-            Err(e) => self.status_notes.say(format!("status page: {e}")),
+            Err(e) => {
+                self.status_notes.say(format!("status page: {e}"));
+                false
+            }
         }
     }
 
@@ -306,11 +339,39 @@ impl Daemon {
     fn cycle(&mut self, now: OffsetDateTime) -> (Snapshot, render::BarOutput, Vec<events::Event>) {
         let mut snap = Snapshot::default();
         self.read_quota(&mut snap, now);
+        self.health = snap.health.clone();
+        self.read_status();
+        self.assemble(snap, now)
+    }
+
+    /// A redraw for a status page change, with no quota request: the quota
+    /// part is whatever the last poll left, its age brought up to date.
+    fn redraw(&mut self, now: OffsetDateTime) -> (Snapshot, render::BarOutput, Vec<events::Event>) {
+        let health = match self.health {
+            Health::Stale { .. } => Health::Stale {
+                seconds: self.age_seconds(now),
+            },
+            ref h => h.clone(),
+        };
+        self.assemble(
+            Snapshot {
+                health,
+                ..Default::default()
+            },
+            now,
+        )
+    }
+
+    fn assemble(
+        &mut self,
+        mut snap: Snapshot,
+        now: OffsetDateTime,
+    ) -> (Snapshot, render::BarOutput, Vec<events::Event>) {
         // The last good reading outlives a failed poll; `health` is what says
         // how much to trust it.
         snap.quota = self.last_quota.clone();
-        self.read_status();
-        snap.outage = self.outage.clone();
+        snap.outage = self.outage.clone().flatten();
+        snap.status_known = self.outage.is_some();
 
         self.refresh_tailer();
         if let Some(t) = self.tailer.as_mut() {
@@ -420,23 +481,30 @@ impl Daemon {
     /// poll immediately, and if that poll also fails the backoff carries on
     /// from where it was — clicking cannot be turned into a way to hammer an
     /// endpoint that is already saying no.
-    fn wait(&mut self, pulse_debt: u64) {
+    fn wait(&mut self, pulse_debt: u64) -> Wake {
         let seconds = self.wait_seconds().saturating_sub(pulse_debt);
-        if self.failures == 0 {
-            self.nap(Duration::from_secs(seconds));
-            return;
-        }
+        let deadline = *self
+            .quota_due
+            .get_or_insert_with(|| Instant::now() + Duration::from_secs(seconds));
 
         let before = self.creds_seen;
-        let deadline = Instant::now() + Duration::from_secs(seconds);
         while let Some(left) = deadline.checked_duration_since(Instant::now()) {
-            if self.nap(CREDS_CHECK_INTERVAL.min(left)) {
-                return;
+            let mut slice = left.min(STATUS_INTERVAL.saturating_sub(self.status_checked.elapsed()));
+            if self.failures > 0 {
+                slice = slice.min(CREDS_CHECK_INTERVAL);
             }
-            if self.creds_mtime() != before {
-                return;
+            if self.nap(slice) {
+                break;
+            }
+            if self.failures > 0 && self.creds_mtime() != before {
+                break;
+            }
+            if self.status_checked.elapsed() >= STATUS_INTERVAL && self.read_status() {
+                return Wake::Status;
             }
         }
+        self.quota_due = None;
+        Wake::Poll
     }
 }
 
@@ -511,7 +579,14 @@ fn main() {
         notes: diag::Notes::default(),
         failures: 0,
         creds_seen: None,
-        status_url: Some(status::STATUS_URL),
+        // The override exists to see the outage look without waiting for a
+        // real one: point it at a local copy of the summary.
+        status_url: Some(
+            std::env::var("CLAUDE_USAGE_STATUS_URL").unwrap_or_else(|_| status::STATUS_URL.into()),
+        ),
+        status_checked: Instant::now(),
+        quota_due: None,
+        health: Health::Ok,
         outage: None,
         status_notes: diag::Notes::default(),
     };
@@ -534,8 +609,12 @@ fn main() {
 
     let mut pulse_debt = 0;
     loop {
-        daemon.wait(pulse_debt);
-        let (snap, bar, events) = daemon.cycle(OffsetDateTime::now_utc());
+        let wake = daemon.wait(pulse_debt);
+        let now = OffsetDateTime::now_utc();
+        let (snap, bar, events) = match wake {
+            Wake::Poll => daemon.cycle(now),
+            Wake::Status => daemon.redraw(now),
+        };
         let pulse_secs = daemon.pulse_seconds(&events, &bar);
         let updated = handle.update(move |t: &mut tray::Indicator| {
             t.bar = bar;
@@ -606,6 +685,9 @@ mod tests {
             failures: 0,
             creds_seen: None,
             status_url: None,
+            status_checked: Instant::now(),
+            quota_due: None,
+            health: Health::Ok,
             outage: None,
             status_notes: diag::Notes::default(),
         }
@@ -1183,6 +1265,61 @@ mod tests {
         // The backoff itself is untouched. One click is one poll, not a
         // licence to hammer an endpoint that is already refusing.
         assert_eq!(d.wait_seconds(), BACKOFF_CAP_SECONDS);
+
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Answers each of `bodies` to one connection, in order, then stops.
+    fn serve(bodies: Vec<&'static str>) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/summary.json", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for body in bodies {
+                let (mut conn, _) = listener.accept().unwrap();
+                let _request = conn.read(&mut [0u8; 4096]);
+                write!(
+                    conn,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .ok();
+            }
+        });
+        url
+    }
+
+    const DEGRADED_PAGE: &str = r#"{"components":[
+        {"id":"k8w3r06qmzrp","name":"Claude API (api.anthropic.com)","status":"operational"},
+        {"id":"yyzkbfz2thpt","name":"Claude Code","status":"degraded_performance"}]}"#;
+
+    #[test]
+    fn an_outage_mid_backoff_redraws_without_cutting_the_backoff_short() {
+        let dir = scratch("status-wake");
+        let mut d = offline_daemon(&dir, None);
+        let mut snap = Snapshot::default();
+        for _ in 0..12 {
+            d.note_failure(&mut snap, quota::FetchError::Network("down".into()), NOW);
+        }
+        d.health = snap.health.clone();
+        d.status_url = Some(serve(vec![DEGRADED_PAGE, "<html>bad gateway</html>"]));
+        d.status_checked = Instant::now() - STATUS_INTERVAL;
+
+        let t = Instant::now();
+        assert_eq!(d.wait(0), Wake::Status);
+        assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+        let due = d.quota_due.expect("the quota poll stays scheduled");
+        assert!(due > Instant::now() + Duration::from_secs(800));
+
+        let (snap, _, events) = d.redraw(NOW);
+        assert_eq!(snap.outage.unwrap().problems[0].component, "Claude Code");
+        assert!(matches!(snap.health, Health::Stale { .. }));
+        assert!(matches!(events[..], [events::Event::ServiceDegraded(_)]));
+
+        // A page that answers garbage keeps the outage instead of
+        // announcing a recovery nobody saw.
+        assert!(!d.read_status());
+        assert!(matches!(d.outage, Some(Some(_))));
 
         std::fs::remove_dir_all(dir).ok();
     }

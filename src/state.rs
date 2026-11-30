@@ -29,6 +29,10 @@ pub struct Snapshot {
     /// Trouble on the status page for the API or Claude Code. Independent of
     /// `health`: that one is about this daemon's own reading of the quota.
     pub outage: Option<Outage>,
+    /// Whether the status page has answered at all since the daemon
+    /// started. Until it has, `outage: None` means "not known yet", not
+    /// "healthy", and must not be read as a recovery.
+    pub status_known: bool,
 }
 
 impl Snapshot {
