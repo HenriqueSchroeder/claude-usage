@@ -29,6 +29,19 @@ without waiting for the next interval, which matters when the endpoint has
 asked for a long backoff. Desktop notifications fire when a configured
 usage threshold is crossed or a quota window resets.
 
+Each poll also reads the public [status page](https://status.claude.com)
+(`/api/v2/summary.json`). When the **Claude API** or **Claude Code**
+component is anything but operational, a dot is stamped on the ring (orange
+while degraded, red on a major outage), the menu lists the affected
+component and the open incident, and one notification fires when it starts
+and one when it ends. The rest of the page (claude.ai, cloud marketplaces,
+add-ins) is ignored on purpose: the page-wide indicator sits at "minor" for
+any of those, and an icon lit by an outage that cannot touch Claude Code
+teaches you to ignore it. A status page that fails to answer keeps the last
+known state rather than inventing a recovery or an outage. The check rides
+the quota poll, so while that is backing off after failures the status
+check waits with it.
+
 A screenshot is pending — this was built and verified headlessly (over
 D-Bus introspection) and nobody has looked at the actual panel yet.
 
