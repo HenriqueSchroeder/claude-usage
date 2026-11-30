@@ -38,9 +38,16 @@ and one when it ends. The rest of the page (claude.ai, cloud marketplaces,
 add-ins) is ignored on purpose: the page-wide indicator sits at "minor" for
 any of those, and an icon lit by an outage that cannot touch Claude Code
 teaches you to ignore it. A status page that fails to answer keeps the last
-known state rather than inventing a recovery or an outage. The check rides
-the quota poll, so while that is backing off after failures the status
-check waits with it.
+known state rather than inventing a recovery or an outage, and until it has
+answered once after startup nothing is announced either way. The check runs
+on its own one-minute clock: a quota poll backing off after failures (up to
+15 minutes) does not delay it, and a change it sees redraws the icon without
+cutting that backoff short.
+
+To see the outage look without waiting for a real one, point the daemon at a
+local copy of the summary with `CLAUDE_USAGE_STATUS_URL`, e.g. a
+`summary.json` with the `Claude Code` component set to
+`degraded_performance`, served by `python3 -m http.server`.
 
 A screenshot is pending — this was built and verified headlessly (over
 D-Bus introspection) and nobody has looked at the actual panel yet.
